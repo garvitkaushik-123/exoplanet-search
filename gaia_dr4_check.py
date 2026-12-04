@@ -10,7 +10,7 @@
 Frozen search criteria are not changed; this is an independent test.
 Usage: python gaia_dr4_check.py  -> results/gaia_dr4/*.csv
 """
-import io, os, sys, time
+import hashlib, io, os, sys, time
 import numpy as np, pandas as pd, requests
 
 TAP = "https://gea.esac.esa.int/tap-server/tap/sync"
@@ -20,12 +20,21 @@ RA, DEC = 130.41031849011165, -68.96737135271921
 
 
 def adql(q, tries=40):
+    # Cache each answer so that an interrupted run resumes without repeating queries
+    cache = f"{OUT}/cache/{hashlib.sha1(q.encode()).hexdigest()[:16]}.csv"
+    if os.path.exists(cache):
+        return pd.read_csv(cache)
     for i in range(tries):
         try:
             r = requests.post(TAP, data=dict(REQUEST="doQuery", LANG="ADQL", FORMAT="csv", QUERY=q), timeout=600)
             if r.status_code == 200 and not r.text.lstrip().startswith("<"):
-                return pd.read_csv(io.StringIO(r.text))
+                d = pd.read_csv(io.StringIO(r.text))
+                os.makedirs(os.path.dirname(cache), exist_ok=True)
+                d.to_csv(cache, index=False)
+                return d
             err = r.text[:300]
+            if r.status_code == 400:  # bad query (e.g. unknown table or column): do not retry
+                break
         except Exception as e:
             err = str(e)
         time.sleep(min(60, 10 * (i + 1)))  # archive queue limits (HTTP 429) right after release
@@ -37,14 +46,7 @@ def target():
     nb.to_csv(f"{OUT}/target_dr3_neighbourhood.csv", index=False)
     print("DR3->DR4 match:\n", nb.to_string(index=False))
     sid = int(nb.sort_values("angular_distance").source_id.iloc[0])
-    cols = ("source_id, ra, dec, parallax, parallax_error, pmra, pmdec, ruwe, astrometric_excess_noise, "
-            "astrometric_excess_noise_sig, ipd_frac_multi_peak, ipd_gof_harmonic_amplitude, blended, "
-            "phot_g_mean_mag, bp_rp, non_single_star, has_epoch_photometry, has_epoch_astrometry, "
-            "phot_variable_flag")
-    try:
-        src = adql(f"SELECT {cols} FROM gaiadr4.gaia_source WHERE source_id = {sid}")
-    except RuntimeError:
-        src = adql(f"SELECT * FROM gaiadr4.gaia_source WHERE source_id = {sid}")
+    src = adql(f"SELECT * FROM gaiadr4.gaia_source WHERE source_id = {sid}")
     src.to_csv(f"{OUT}/target_gaia_source.csv", index=False)
     print("\nDR4 gaia_source:\n", src.T.to_string(header=False))
     hits = {}
